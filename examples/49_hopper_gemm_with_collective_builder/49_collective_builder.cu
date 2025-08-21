@@ -151,15 +151,15 @@ struct Options {
 
   bool help;
   bool error;
-
-  int m, n, k, l;
+  bool raster_along_n;     // true=沿N方向栅格/temporal
+  int m, n, k, l, num_iter;
   float alpha, beta;
 
   Options():
     help(false),
     error(false),
-    m(2048), n(2048), k(2048), l(1),
-    alpha(1.f), beta(0.f)
+    m(2048), n(2048), k(2048), l(1), raster_along_n(false),   // 默认沿M
+    alpha(1.f), beta(0.f), num_iter(1)
   { }
 
   // Parses the command line
@@ -177,6 +177,8 @@ struct Options {
     cmd.get_cmd_line_argument("l", l, 1);
     cmd.get_cmd_line_argument("alpha", alpha, 1.f);
     cmd.get_cmd_line_argument("beta", beta, 0.f);
+    cmd.get_cmd_line_argument("num_iter", num_iter, 1);
+    raster_along_n = cmd.check_cmd_line_flag("raster_n");        // --raster_n
   }
 
   /// Prints the usage statement.
@@ -225,7 +227,43 @@ bool initialize_block(
 
   return true;
 }
+template <class Element>
+bool initialize_block_fixed_value(
+  cutlass::DeviceAllocation<Element>& block, // GPU block
+  Element value,                             // 初始化值
+  int rows,                                  // 矩阵行数
+  int columns                                // 矩阵列数
+) {
+  // 计算总大小
+  int size = rows * columns;
 
+  // 在 Host 上创建并初始化数据
+  std::vector<Element> host_data(size, value); // 全部填充为指定值
+
+  // // 打印 Host 数据（可选）
+  // std::cout << "Host Data:" << std::endl;
+  // for (int i = 0; i < rows; ++i) {
+  //   for (int j = 0; j < columns; ++j) {
+  //     std::cout << host_data[i * columns + j] << " ";
+  //   }
+  //   std::cout << std::endl;
+  // }
+
+  // 确保 GPU 上的块大小足够，并重置 block 内存
+  block.reset(size);
+
+  // 将数据从 Host 拷贝到 GPU
+  cudaMemcpy(block.get(), host_data.data(), size * sizeof(Element), cudaMemcpyHostToDevice);
+
+  // 同步以确保拷贝完成
+  cudaError_t result = cudaDeviceSynchronize();
+  if (result != cudaSuccess) {
+    std::cerr << "cudaDeviceSynchronize failed: " << cudaGetErrorString(result) << std::endl;
+    return false;
+  }
+
+  return true;
+}
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
 #if defined(CUTLASS_ARCH_MMA_SM90_SUPPORTED)
@@ -304,9 +342,14 @@ struct ExampleRunner {
   // These tags also provide additional metadata that can be queried at compile time.
   using DefaultOperation = cutlass::epilogue::fusion::LinearCombination<ElementD, ElementCompute, ElementC, ElementScalar, RoundStyle>;
 
+
+  using TileShape = Shape<_128, _128, _32>;
+  using ClusterShape = Shape<_1, _1, _1>;
+
+  
   using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
       cutlass::arch::Sm90, cutlass::arch::OpClassTensorOp,
-      Shape<_128,_128,_64>, Shape<_1,_1,_1>,
+      TileShape, ClusterShape,
       cutlass::epilogue::collective::EpilogueTileAuto,
       ElementAccumulator, ElementCompute,
       ElementC, LayoutC, AlignmentC,
@@ -320,7 +363,7 @@ struct ExampleRunner {
       ElementA, LayoutA, AlignmentA,
       ElementB, LayoutB, AlignmentB,
       ElementAccumulator,
-      Shape<_128,_128,_64>, Shape<_2,_1,_1>,
+      TileShape, ClusterShape,
       cute::conditional_t<cute::is_same_v<StageCountType, cutlass::gemm::collective::StageCountAuto>,
           cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
           StageCountType>,
@@ -370,6 +413,7 @@ struct ExampleRunner {
   //
 
   bool verify(const ProblemShapeType& problem_size, float alpha, float beta) {
+    
     auto [M, N, K, L] = problem_size;
 
     cutlass::TensorRef ref_A(block_A.get(), Gemm::LayoutA::packed({M, K}));
@@ -405,6 +449,42 @@ struct ExampleRunner {
     // Check if output from CUTLASS kernel and reference kernel are equal or not
     bool passed = cutlass::reference::device::BlockCompareEqual(block_ref_D.get(), block_D.get(), block_D.size());
 
+
+    // 将设备数据复制到主机
+    std::vector<typename Gemm::ElementA> host_A(block_A.size());
+    std::vector<typename Gemm::ElementB> host_B(block_B.size());
+    std::vector<typename Gemm::ElementD> host_D(block_D.size());
+
+    cudaMemcpy(host_A.data(), block_A.get(), block_A.size() * sizeof(typename Gemm::ElementA), cudaMemcpyDeviceToHost);
+    cudaMemcpy(host_B.data(), block_B.get(), block_B.size() * sizeof(typename Gemm::ElementB), cudaMemcpyDeviceToHost);
+    cudaMemcpy(host_D.data(), block_D.get(), block_D.size() * sizeof(typename Gemm::ElementD), cudaMemcpyDeviceToHost);
+    // // 打印 block_A
+    // std::cout << "print-block_A:" << std::endl;
+    // for (int i = 0; i < M; ++i) {
+    //     for (int j = 0; j < K; ++j) {
+    //         std::cout << static_cast<float>(host_A[i * K + j]) << " ";
+    //     }
+    //     std::cout << std::endl; // 每行换行
+    // }
+
+    // // 打印 block_B
+    // std::cout << "print-block_B:" << std::endl;
+    // for (int i = 0; i < K; ++i) {
+    //     for (int j = 0; j < N; ++j) {
+    //         std::cout << static_cast<float>(host_B[i + j * K]) << " ";
+    //     }
+    //     std::cout << std::endl; // 每行换行
+    // }
+
+    // 打印 block_D
+    std::cout << "print-block_D:" << std::endl;
+    for (int i = 0; i < M; ++i) {
+        for (int j = 0; j < N; ++j) {
+            std::cout << static_cast<float>(host_D[i + j * M]) << " ";
+        }
+        std::cout << std::endl; // 每行换行
+    }
+
     return passed;
   }
 
@@ -427,6 +507,11 @@ struct ExampleRunner {
     initialize_block(block_A, seed + 2023);
     initialize_block(block_B, seed + 2022);
     initialize_block(block_C, seed + 2021);
+
+
+
+    // initialize_block_fixed_value(block_A, ElementA(1.0f), M, K);
+    // initialize_block_fixed_value(block_B, ElementB(1.0f), K, N);
   }
 
   bool run(const Options& options, const cutlass::KernelHardwareInfo& hw_info) {
@@ -434,13 +519,29 @@ struct ExampleRunner {
 
     initialize(problem_size);
 
+    
+    using SchedulerArgs = typename Gemm::GemmKernel::TileSchedulerArguments;
+
+    SchedulerArgs sched{};  // 调度器参数
+
+    // ★ 从字段类型推导枚举（跨版本最稳）
+    using RO = std::remove_cv_t<decltype(sched.raster_order)>;
+
+    // 这里用你的开关。你目前的代码里没有 raster_along_n，
+    // 要么加到 Options 里，要么先写个常量测试。
+    bool along_n = /* 比如：options.raster_along_n */ true;  // <- 这样写也没关系。反正就是一直都必须沿着N维度走
+
+    sched.raster_order = along_n ? RO::AlongN : RO::AlongM;
+
+
+
     typename Gemm::Arguments arguments{
       cutlass::gemm::GemmUniversalMode::kGemm,
       problem_size,
       {block_A.get(), stride_A, block_B.get(), stride_B},
       {{}, // epilogue.thread
        block_C.get(), stride_C, block_D.get(), stride_D},
-      hw_info
+      hw_info, sched
     };
 
     // Custom EVT fusions will have nested unnamed args, the structure of which
@@ -488,7 +589,58 @@ struct ExampleRunner {
     }
 
     // Run the GEMM
-    status = gemm_op.run();
+    // status = gemm_op.run();
+
+
+    // 初始化迭代次数
+    int iter = options.num_iter;
+
+    // CUDA events 用于总时间的计时
+    cudaEvent_t start, stop;
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+
+
+    // 同步并记录开始时间
+    cudaDeviceSynchronize();
+    cudaEventRecord(start, 0);
+
+    for (int i = 0; i < iter; ++i) {
+        // 执行 gemm 操作
+        status = gemm_op.run();
+    }
+
+    // 记录结束时间并同步
+    cudaEventRecord(stop, 0);
+    cudaEventSynchronize(stop);
+
+    // 计算总时间并输出
+    float total_time_ms = 0;
+    cudaEventElapsedTime(&total_time_ms, start, stop);
+    float average_time = total_time_ms / iter;
+    std::cout << "Total time for " << iter << " iterations: " << total_time_ms << " ms" << std::endl;
+    std::cout << "Average time per iteration: " << average_time << " ms" << std::endl;
+
+
+
+    double m = static_cast<double>(options.m);
+    double n = static_cast<double>(options.n);
+    double k = static_cast<double>(options.k);
+    double flops = 2.0 * (m * n * k);
+    double memory_footprint = 2.0 * (m * k*n/128 + n*k*m/128);
+    double time_s = average_time / 1000.0; // 转换为秒
+    double tflops = flops / (time_s * 1.0e12); // 转换为 TFLOPS
+    double bandwidth = memory_footprint / (time_s * 1.0e9);
+    std::cout << "Performance: " << tflops << " TFLOPS"
+              << " ; Bandwidth: " << bandwidth << " GB/s" << std::endl;
+
+    // 清理 CUDA events
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+
+
+
+
     if (status != cutlass::Status::kSuccess) {
       std::cerr << "Failed to launch the CUTLASS kernel. Last CUDA error is: "
                 << cudaGetErrorString(cudaGetLastError()) << std::endl;
@@ -588,61 +740,61 @@ int main(int argc, char const **args) {
   // stage count. Note that the behavior of the CollectiveBuilder with `Auto` parameters is subject to change
   // -- do not rely on `Auto` if you require a specific scheduling policy.
   // If you opt in to a non-'Auto' schedule, make sure all collectives are built using specific, compatible schedules.
-  ExampleRunner<> auto_schedule_auto_stage_runner;
-  passed = auto_schedule_auto_stage_runner.run(options, hw_info);
-  print_result("Automatically-selected schedule and stage count", passed);
+  // ExampleRunner<> auto_schedule_auto_stage_runner;
+  // passed = auto_schedule_auto_stage_runner.run(options, hw_info);
+  // print_result("Automatically-selected schedule and stage count", passed);
 
-  // One can override the stage count used in the GEMM by replacing cutlass::gemm::collective::StageCountAuto
-  // with the number of stages to use (5 in this case).
-  ExampleRunner<
-    cutlass::gemm::collective::KernelScheduleAuto,
-    cutlass::epilogue::collective::EpilogueScheduleAuto,
-    _5> auto_schedule_5_stage_runner;
+  // // One can override the stage count used in the GEMM by replacing cutlass::gemm::collective::StageCountAuto
+  // // with the number of stages to use (5 in this case).
+  // ExampleRunner<
+  //   cutlass::gemm::collective::KernelScheduleAuto,
+  //   cutlass::epilogue::collective::EpilogueScheduleAuto,
+  //   _5> auto_schedule_5_stage_runner;
 
-  passed = auto_schedule_5_stage_runner.run(options, hw_info);
-  print_result("Automatically-selected schedule with 5 stages", passed);
+  // passed = auto_schedule_5_stage_runner.run(options, hw_info);
+  // print_result("Automatically-selected schedule with 5 stages", passed);
 
-  // One can also override the scheduling policy to use. In this case, use the KernelTma scheduling
-  // policy, which specifies that the Hopper TMA feature should be used, and we also use an epilogue
-  // that does not use any shared memory.
-  ExampleRunner<cutlass::gemm::KernelTma, cutlass::epilogue::NoSmemWarpSpecialized> tma_schedule_auto_stage_runner;
-  passed = tma_schedule_auto_stage_runner.run(options, hw_info);
-  print_result("TMA schedule with automatically-selected stage count", passed);
+  // // One can also override the scheduling policy to use. In this case, use the KernelTma scheduling
+  // // policy, which specifies that the Hopper TMA feature should be used, and we also use an epilogue
+  // // that does not use any shared memory.
+  // ExampleRunner<cutlass::gemm::KernelTma, cutlass::epilogue::NoSmemWarpSpecialized> tma_schedule_auto_stage_runner;
+  // passed = tma_schedule_auto_stage_runner.run(options, hw_info);
+  // print_result("TMA schedule with automatically-selected stage count", passed);
 
-  // Here, we override the scheduling policy to use Hopper's TMA feature alongside the warp-specialized
-  // scheduling policy, and an epilogue that does not use any shared memory.
-  ExampleRunner<cutlass::gemm::KernelTmaWarpSpecialized, cutlass::epilogue::NoSmemWarpSpecialized> ws_schedule_auto_stage_runner;
-  passed = ws_schedule_auto_stage_runner.run(options, hw_info);
-  print_result("Warp-specialized TMA schedule with automatically-selected stage count", passed);
+  // // Here, we override the scheduling policy to use Hopper's TMA feature alongside the warp-specialized
+  // // scheduling policy, and an epilogue that does not use any shared memory.
+  // ExampleRunner<cutlass::gemm::KernelTmaWarpSpecialized, cutlass::epilogue::NoSmemWarpSpecialized> ws_schedule_auto_stage_runner;
+  // passed = ws_schedule_auto_stage_runner.run(options, hw_info);
+  // print_result("Warp-specialized TMA schedule with automatically-selected stage count", passed);
 
-  // Here, we override the scheduling policy to use Hopper's TMA feature, alongside the warp-specialized
-  // scheduling policy, TMA-based epilogue, leveraging persistent thread blocks.
+  // // Here, we override the scheduling policy to use Hopper's TMA feature, alongside the warp-specialized
+  // // scheduling policy, TMA-based epilogue, leveraging persistent thread blocks.
   ExampleRunner<
     cutlass::gemm::KernelTmaWarpSpecializedPingpong,
     cutlass::epilogue::TmaWarpSpecialized> ws_pingpong_schedule_auto_stage_runner;
   passed = ws_pingpong_schedule_auto_stage_runner.run(options, hw_info);
   print_result("Ping-pong warp-specialized TMA schedule with automatically-selected stage count", passed);
 
-  // Here, we override the scheduling policy to use stream-K problem decomposition atop the cooperative
-  // warp-specialized scheduling policy. This kernel continues to leverage persistent thread blocks
-  // as well aso TMA in both the mainloop and epilogue.
-  ExampleRunner<
-    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
-    cutlass::epilogue::TmaWarpSpecializedCooperative,
-    cutlass::gemm::collective::StageCountAuto,
-    cutlass::gemm::StreamKScheduler> ws_cooperative_stream_k_schedule_auto_stage_runner;
-  passed = ws_cooperative_stream_k_schedule_auto_stage_runner.run(options, hw_info);
-  print_result("Cooperative warp-specialized TMA schedule using stream-K with automatically-selected stage count", passed);
+  // // Here, we override the scheduling policy to use stream-K problem decomposition atop the cooperative
+  // // warp-specialized scheduling policy. This kernel continues to leverage persistent thread blocks
+  // // as well aso TMA in both the mainloop and epilogue.
+  // ExampleRunner<
+  //   cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+  //   cutlass::epilogue::TmaWarpSpecializedCooperative,
+  //   cutlass::gemm::collective::StageCountAuto,
+  //   cutlass::gemm::StreamKScheduler> ws_cooperative_stream_k_schedule_auto_stage_runner;
+  // passed = ws_cooperative_stream_k_schedule_auto_stage_runner.run(options, hw_info);
+  // print_result("Cooperative warp-specialized TMA schedule using stream-K with automatically-selected stage count", passed);
 
   // Here, we override the fusion operation to use a customized EVT fusion, in addition to the previous schedule overrides
-  ExampleRunner<
-    cutlass::gemm::KernelTmaWarpSpecializedCooperative,
-    cutlass::epilogue::TmaWarpSpecializedCooperative,
-    cutlass::gemm::collective::StageCountAuto,
-    cutlass::gemm::PersistentScheduler,
-    true> ws_cooperative_schedule_auto_stage_custom_evt_runner;
-  passed = ws_cooperative_schedule_auto_stage_custom_evt_runner.run(options, hw_info);
-  print_result("Cooperative warp-specialized TMA schedule using custom epilogue visitor tree with automatically-selected stage count", passed);
+  // ExampleRunner<
+  //   cutlass::gemm::KernelTmaWarpSpecializedCooperative,
+  //   cutlass::epilogue::TmaWarpSpecializedCooperative,
+  //   cutlass::gemm::collective::StageCountAuto,
+  //   cutlass::gemm::PersistentScheduler,
+  //   false> ws_cooperative_schedule_auto_stage_custom_evt_runner;
+  // passed = ws_cooperative_schedule_auto_stage_custom_evt_runner.run(options, hw_info);
+  // print_result("Cooperative warp-specialized TMA schedule using custom epilogue visitor tree with automatically-selected stage count", passed);
 
 #endif
 
