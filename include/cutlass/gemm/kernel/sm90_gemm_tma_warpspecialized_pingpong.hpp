@@ -439,7 +439,9 @@ public:
     Tensor gB_nkl = get<1>(load_inputs);
 
     // Get pipeline stage increments from tensor shapes
-    auto k_tile_count = size<3>(gA_mkl);
+    // auto k_tile_count = size<3>(gA_mkl);
+    auto k_tile_count = get<1>(blk_shape)/get<2>(blk_shape);
+
     auto c_tile_count = CollectiveEpilogue::get_load_pipe_increment(blk_shape);
     auto d_tile_count = CollectiveEpilogue::get_store_pipe_increment(blk_shape);
 
@@ -494,7 +496,9 @@ public:
           auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
 
 
-          auto k_tile_iter  = cute::make_coord_iterator(shape<3>(gA_mkl));
+          // auto k_tile_iter  = cute::make_coord_iterator(shape<3>(gA_mkl));
+          auto work_k_tile_start = k_tile_count*blockIdx.y;
+          auto k_tile_iter = cute::make_coord_iterator(idx2crd(work_k_tile_start, shape<3>(gA_mkl)), shape<3>(gA_mkl));
           // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
           //   printf("prod-000\n");
           // }

@@ -276,7 +276,7 @@ public:
 
     auto problem_shape_mnkl = cute::append<4>(problem_shape_mnk, cute::Int<1>{});
     dim3 problem_blocks = get_tiled_cta_shape_mnl(problem_shape_mnkl, cta_shape, cluster_shape);
-    dim3 grid_shape = dim3(get<0>(problem_blocks), 1, 1);
+    dim3 grid_shape = dim3(get<0>(problem_blocks), get<2>(problem_shape_mnkl)/get<1>(cta_shape), 1);
 
     return grid_shape;
     // return Params::get_grid_shape(
