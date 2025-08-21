@@ -344,15 +344,17 @@ public:
 
     auto problem_shape_mnkl = cute::append<4>(problem_shape_mnk, cute::Int<1>{});
     dim3 problem_blocks = get_tiled_cta_shape_mnl(problem_shape_mnkl, cta_shape, cluster_shape);
+    dim3 grid_shape = dim3(get<0>(problem_blocks), get<2>(problem_shape_mnkl)/get<1>(cta_shape), 1);
 
-    return Params::get_grid_shape(
-      problem_blocks,
-      to_gemm_coord(cluster_shape),
-      hw_info,
-      arguments.max_swizzle_size,
-      arguments.raster_order,
-      /* truncate_by_problem_size = */true
-    );
+    return grid_shape;
+    // return Params::get_grid_shape(
+    //   problem_blocks,
+    //   to_gemm_coord(cluster_shape),
+    //   hw_info,
+    //   arguments.max_swizzle_size,
+    //   arguments.raster_order,
+    //   /* truncate_by_problem_size = */true
+    // );
   }
 
   // Given the inputs, computes the physical grid we should launch.

@@ -521,7 +521,7 @@ public:
     // Separate out problem shape for convenience
     // Optionally append 1s until problem shape is rank-4 in case it is only rank-3 (MNK)
     auto problem_shape_MNKL = append<4>(params.problem_shape, Int<1>{});
-
+    auto [M, N, K, L] = problem_shape_MNKL;
     // Get the appropriate blocks for this thread block -- potential for thread block locality
     TiledMma tiled_mma;
     auto blk_shape = TileShape{};                                                                // (BLK_M,BLK_N,BLK_K)
@@ -541,7 +541,9 @@ public:
     Tensor gB_nkl = get<1>(load_inputs);
 
     // Get pipeline stage increments from tensor shapes
-    auto k_tile_count = size<3>(gA_mkl);
+    // auto k_tile_count = size<3>(gA_mkl);
+    auto k_tile_count = get<1>(blk_shape)/get<2>(blk_shape);
+
     auto c_tile_count = CollectiveEpilogue::get_load_pipe_increment(blk_shape);
     auto d_tile_count = CollectiveEpilogue::get_store_pipe_increment(blk_shape);
 
@@ -551,18 +553,14 @@ public:
     }
 
     if (warp_group_role == WarpGroupRole::Consumer1) {
-
-      if constexpr (not IsSchedDynamicPersistent) {
-        // Advance 2nd Math WG to the next work tile for the startup
-        scheduler.advance_to_next_work();
-      }
-
+      // Advance 2nd Math WG to the next work tile for the startup
+      // scheduler.advance_to_next_work();
       // Advance 2nd Math WG pipeline states to the end of 1st Math WG
       mainloop_pipe_consumer_state.advance(k_tile_count);
       epi_load_pipe_consumer_state.advance(c_tile_count);
       epi_store_pipe_producer_state.advance(d_tile_count);
     }
-    auto work_tile_info = scheduler.initial_work_tile_info(ClusterShape{});
+    // auto work_tile_info = scheduler.initial_work_tile_info(ClusterShape{});
 
     // Wait for all thread blocks in the Cluster
     cluster_wait_fn();
@@ -622,22 +620,42 @@ public:
         // unflushed global memory prior to this instruction
         cutlass::arch::wait_on_dependent_grids();
         bool do_load_order_arrive = true;
-        bool requires_clc_query = true;
-        while (work_tile_info.is_valid()) {
-          // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
-          auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
-          auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
-          auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
-          auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
+        // while (work_tile_info.is_valid()) {
+        //   // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
+        //   auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
+        //   auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
+        //   auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
+        //   auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
+        //   if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
+        //     printf("prod-m=%d, n=%d\n", m_coord, n_coord);
+        //   }
 
-          auto k_tile_iter  = cute::make_coord_iterator(shape<3>(gA_mkl));
-
-          if (requires_clc_query) {
-            scheduler_throttle_pipeline.producer_acquire(scheduler_pipe_throttle_producer_state);
-            scheduler_throttle_pipeline.producer_commit(scheduler_pipe_throttle_producer_state);
-            ++scheduler_pipe_throttle_producer_state;
+        for(int yy=0; yy<N/get<1>(blk_shape); yy++) {
+          // auto m_coord = blockIdx.x;
+          auto m_coord = blockIdx.x;
+          int n_coord;
+          if(yy%2==0){
+            n_coord = yy/2;
+          }
+          else{
+            n_coord = yy/2+N/get<1>(blk_shape)/2;
           }
 
+          // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
+          //   printf("prod-m=%d, n=%d\n", m_coord, n_coord);
+          // }
+
+          // auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));  /(K/get<1>(blk_shape))
+          auto l_coord = 0;
+          auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
+
+
+          // auto k_tile_iter  = cute::make_coord_iterator(shape<3>(gA_mkl));
+          auto work_k_tile_start = k_tile_count*blockIdx.y;
+          auto k_tile_iter = cute::make_coord_iterator(idx2crd(work_k_tile_start, shape<3>(gA_mkl)), shape<3>(gA_mkl));
+          // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
+          //   printf("prod-000\n");
+          // }
           collective_mainloop.load(
             params.mainloop,
             mainloop_pipeline,
@@ -653,10 +671,10 @@ public:
           mainloop_pipe_producer_state.advance(k_tile_count);
 
           // Signal for the epilogue load warp to begin
-          if (do_load_order_arrive) {
-            load_order_barrier.arrive();
-            do_load_order_arrive = false;
-          }
+          // if (do_load_order_arrive) {
+          //   load_order_barrier.arrive();
+          //   do_load_order_arrive = false;
+          // }
 
           if constexpr (IsSchedDynamicPersistent) {  
             // Get next work tile
@@ -672,9 +690,8 @@ public:
           }
           else {
           // Get next work tile
-          scheduler.advance_to_next_work();
-          work_tile_info = scheduler.get_current_work();
-          }
+          // scheduler.advance_to_next_work();
+          // work_tile_info = scheduler.get_current_work();
         } // Scheduler work fetch loop
 
         // Make sure all Consumer Warp Groups have been waited upon
@@ -735,112 +752,81 @@ public:
       }
 
       // Epilogue Producer Warp
-      else if (producer_warp_role == ProducerWarpRole::Epilogue && collective_epilogue.is_producer_load_needed()) {
+      // else if (producer_warp_role == ProducerWarpRole::Epilogue && collective_epilogue.is_producer_load_needed()) {
 
-        // Ensure that the prefetched kernel does not touch
-        // unflushed global memory prior to this instruction
-        cutlass::arch::wait_on_dependent_grids();
+      //   load_order_barrier.wait();
+      //   while (work_tile_info.is_valid()) {
+      //     // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
+      //     auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
+      //     auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
+      //     auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
+      //     auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
 
-        bool do_load_order_wait = true;
-        while (work_tile_info.is_valid()) {
-          if (do_load_order_wait) {
-            load_order_barrier.wait();
-            do_load_order_wait = false;
-          }
+      //     epi_load_pipe_producer_state =
+      //     collective_epilogue.load(
+      //       epi_load_pipeline,
+      //       epi_load_pipe_producer_state,
+      //       problem_shape_MNKL,
+      //       blk_shape,
+      //       blk_coord,
+      //       tiled_mma,
+      //       lane_idx,
+      //       shared_storage.tensors.epilogue
+      //     );
 
-          // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
-          auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
-          auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
-          auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
-          auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
+      //     // Get next work tile
+      //     scheduler.advance_to_next_work();
+      //     work_tile_info = scheduler.get_current_work();
+      //   } // Scheduler work fetch loop
 
-          epi_load_pipe_producer_state =
-          collective_epilogue.load(
-            epi_load_pipeline,
-            epi_load_pipe_producer_state,
-            problem_shape_MNKL,
-            blk_shape,
-            blk_coord,
-            tiled_mma,
-            lane_idx,
-            shared_storage.tensors.epilogue
-          );
-
-          if constexpr (IsSchedDynamicPersistent) {  
-            // Get next work tile
-            auto [next_work_tile_info, increment_pipe] = 
-              scheduler.fetch_next_work(
-                  work_tile_info, scheduler_pipeline, scheduler_pipe_consumer_state);
-
-            work_tile_info = next_work_tile_info;
-            if (increment_pipe) {
-              ++scheduler_pipe_consumer_state;
-            }
-          }
-          else {
-          // Get next work tile
-          scheduler.advance_to_next_work();
-          work_tile_info = scheduler.get_current_work();
-          }
-        } // Scheduler work fetch loop
-
-        // Make sure all Consumer Warp Groups have been waited upon
-        collective_epilogue.load_tail(epi_load_pipeline, epi_load_pipe_producer_state);
-
-        if constexpr (IsSchedDynamicPersistent) {  
-          auto [next_work_tile_info, increment_pipe] = 
-            scheduler.fetch_next_work(
-                work_tile_info, scheduler_pipeline, scheduler_pipe_consumer_state);
-        }
-      } // Epilogue Producer Warp End
+      //   // Make sure all Consumer Warp Groups have been waited upon
+      //   collective_epilogue.load_tail(epi_load_pipeline, epi_load_pipe_producer_state);
+      // } // Epilogue Producer Warp End
     } // Producer Warp Group End
 
     else if (warp_group_role == WarpGroupRole::Consumer0 || warp_group_role == WarpGroupRole::Consumer1) {
       cutlass::arch::warpgroup_reg_alloc<MmaRegisterRequirement>();
 
-      #ifdef CUTLASS_ENABLE_GDC_FOR_SM90
-      // It is possible to have work tiles start off invalid,
-      // so we have to check that first.
-      if (not work_tile_info.is_valid()) {
-        // Hint on an early release of global memory resources.
-        // The timing of calling this function only influences performance,
-        // not functional correctness.
-        cutlass::arch::launch_dependent_grids();
+      // while (work_tile_info.is_valid()) {
+      //   // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
+      //   auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
+      //   auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
+      //   auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
+      //   auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
+      //   if (blockIdx.x==0 && blockIdx.y==0 && (threadIdx.x==128 || threadIdx.x==256)) {
+      //     printf("cons[%d]-m=%d, n=%d\n",
+      //           (threadIdx.x==128?0:1), m_coord, n_coord);
+      //     printf("NumMmaWarpGroups=%d\n", NumMmaWarpGroups);
+      //   }
+      // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==256){
+      //   printf("cons-000\n");
+      // }
 
-        return;
-      }
-      #endif
-      
-      if constexpr (IsSchedDynamicPersistent) {
-        // Consumer0's initial tile is static. It starts consuming the 2nd tile.
-        if (warp_group_role == WarpGroupRole::Consumer0) {
-            ++scheduler_pipe_consumer_state;
-        } 
+      for(int yy=0; yy<N/get<1>(blk_shape)/2; yy++) {
+        auto m_coord = blockIdx.x;
+        int n_coord;
+        if(threadIdx.x<256){
+          n_coord = yy;
+        }
+        else{
+          n_coord = yy+N/get<1>(blk_shape)/2;
+        }
 
-        if (warp_group_role == WarpGroupRole::Consumer1) {
-          // Get next work tile
-          auto [next_work_tile_info, increment_pipe] = 
-            scheduler.fetch_next_work(
-                work_tile_info, scheduler_pipeline, scheduler_pipe_consumer_state);
+        // if (blockIdx.x==0 && blockIdx.y==0 && (threadIdx.x==128 || threadIdx.x==256)) {
+        //   printf("cons[%d]-m=%d, n=%d\n",
+        //         (threadIdx.x==128?0:1), m_coord, n_coord);
+        // }
 
-          work_tile_info = next_work_tile_info;
-          if (increment_pipe) {
-            ++scheduler_pipe_consumer_state;
-            ++scheduler_pipe_consumer_state;
-          }
-        } 
-      }
 
-      while (work_tile_info.is_valid()) {
-        // Compute m_coord, n_coord, l_coord with the post-tiled m-shape and n-shape
-        auto m_coord = idx2crd(work_tile_info.M_idx, shape<2>(gA_mkl));
-        auto n_coord = idx2crd(work_tile_info.N_idx, shape<2>(gB_nkl));
-        auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
+        // auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
+        auto l_coord = 0;
         auto blk_coord = make_coord(m_coord, n_coord, _, l_coord);
 
         // Allocate the accumulators for the (M,N) blk_shape
         Tensor accumulators = partition_fragment_C(tiled_mma, take<0,2>(blk_shape));               // (MMA,MMA_M,MMA_N)
-
+        // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==256){
+        //   printf("cons-111\n");
+        // }
         // Order two Math WG's MMA one after the other, helps hide Epilogue
         math_wg_order_barrier.wait();
 
@@ -894,7 +880,9 @@ public:
           warp_group_thread_idx,
           shared_storage.tensors.epilogue
         );
-
+        // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==256){
+        //   printf("cons-333\n");
+        // }
         // TMA store pipeline wait is only visible to TMA-issuing warp, so for multiple-consumer kernels
         // we need to wait for all TMA stores to complete before issuing consumer order barrier arrives
         // to ensure next math consumer doesn't overwrite smem of in-flight TMA stores of current consumer.
@@ -930,9 +918,8 @@ public:
         }
         else {
         // Get next work tile
-        scheduler.advance_to_next_work(NumMmaWarpGroups);
-        work_tile_info = scheduler.get_current_work();
-        }
+        // scheduler.advance_to_next_work(NumMmaWarpGroups);
+        // work_tile_info = scheduler.get_current_work();
       } // Scheduler work fetch loop
     } // Consumer Warp Groups End
 #endif
