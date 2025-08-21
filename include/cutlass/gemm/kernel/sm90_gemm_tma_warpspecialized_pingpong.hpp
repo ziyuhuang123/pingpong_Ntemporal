@@ -485,9 +485,9 @@ public:
             n_coord = yy/2+N/get<1>(blk_shape)/2;
           }
 
-          if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
-            printf("prod-m=%d, n=%d\n", m_coord, n_coord);
-          }
+          // if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==0){
+          //   printf("prod-m=%d, n=%d\n", m_coord, n_coord);
+          // }
 
           // auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));  /(K/get<1>(blk_shape))
           auto l_coord = 0;
@@ -589,10 +589,10 @@ public:
           n_coord = yy+N/get<1>(blk_shape)/2;
         }
 
-        if (blockIdx.x==0 && blockIdx.y==0 && (threadIdx.x==128 || threadIdx.x==256)) {
-          printf("cons[%d]-m=%d, n=%d\n",
-                (threadIdx.x==128?0:1), m_coord, n_coord);
-        }
+        // if (blockIdx.x==0 && blockIdx.y==0 && (threadIdx.x==128 || threadIdx.x==256)) {
+        //   printf("cons[%d]-m=%d, n=%d\n",
+        //         (threadIdx.x==128?0:1), m_coord, n_coord);
+        // }
 
 
         // auto l_coord = idx2crd(work_tile_info.L_idx, shape<4>(gB_nkl));
@@ -628,10 +628,7 @@ public:
         );
         // Update starting mainloop pipeline state for the next tile
         mainloop_pipe_consumer_state.advance(k_tile_count * NumMmaWarpGroups);
-        if(blockIdx.x==0&&blockIdx.y==0&&threadIdx.x==256){
-          // printf("cons-222\n");
-          printf("accum=%f\n", float(accumulators[0]));
-        }
+
         // Order two Math WG's Epilogue one after the other
         math_wg_order_barrier.wait();
 

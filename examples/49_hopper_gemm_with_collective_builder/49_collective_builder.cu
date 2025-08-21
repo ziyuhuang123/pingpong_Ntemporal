@@ -476,14 +476,14 @@ struct ExampleRunner {
     //     std::cout << std::endl; // 每行换行
     // }
 
-    // 打印 block_D
-    std::cout << "print-block_D:" << std::endl;
-    for (int i = 0; i < M; ++i) {
-        for (int j = 0; j < N; ++j) {
-            std::cout << static_cast<float>(host_D[i + j * M]) << " ";
-        }
-        std::cout << std::endl; // 每行换行
-    }
+    // // 打印 block_D
+    // std::cout << "print-block_D:" << std::endl;
+    // for (int i = 0; i < M; ++i) {
+    //     for (int j = 0; j < N; ++j) {
+    //         std::cout << static_cast<float>(host_D[i + j * M]) << " ";
+    //     }
+    //     std::cout << std::endl; // 每行换行
+    // }
 
     return passed;
   }
